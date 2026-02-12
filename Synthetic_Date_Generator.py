@@ -1,269 +1,279 @@
 import os
+import json
 import pyodbc
 import random
-from typing import TypedDict, List
-from langchain_groq import ChatGroq
-from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import JsonOutputParser
-from langgraph.graph import StateGraph, END
-from faker import Faker
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
+from faker import Faker
+from langchain_groq import ChatGroq
+from langchain_core.prompts import ChatPromptTemplate
 
+# ------------------------------------------------------------------
+# 1. SETUP
+# ------------------------------------------------------------------
+load_dotenv()
 fake = Faker('en_IN')
 
-load_dotenv()
-
-if not os.getenv("GROQ_API_KEY"):
-    print(" Error: API Key nahi mili! .env file check karo.")
-else:
-    print(" API Key Loaded Successfully!")
-
-llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=1.0)
-
-
-def format_time_no_seconds(date_str):
-    try:
-        clean_str = date_str.replace("T", " ").split(".")[0]
-        try:
-            dt = datetime.strptime(clean_str, "%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            dt = datetime.strptime(clean_str, "%Y-%m-%d %H:%M")
-        random_minutes = random.randint(0, 59)
-        dt = dt.replace(minute=random_minutes, second=0)
-        return dt.strftime("%Y-%m-%d %H:%M")
-    except:
-        return date_str
-
-def get_next_id(table_name, col_name, default_start=1):
-    
-    DB_NAME = "ODS"
-    try:
-        conn = pyodbc.connect("DRIVER={ODBC Driver 17 for SQL Server};SERVER=.;Trusted_Connection=yes;")
-        cursor = conn.cursor()
-        cursor.execute(f"SELECT * FROM sys.databases WHERE name = '{DB_NAME}'")
-        if not cursor.fetchone(): return default_start
-        cursor.execute(f"USE {DB_NAME}")
-        
-        
-        clean_table = table_name.replace('dbo.', '')
-        cursor.execute(f"SELECT * FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = '{clean_table}'")
-        if not cursor.fetchone(): return default_start
-
-        
-        cursor.execute(f"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = '{clean_table}' AND COLUMN_NAME = '{col_name}'")
-        if not cursor.fetchone(): return default_start
-
-        
-        cursor.execute(f"SELECT MAX([{col_name}]) FROM {table_name}")
-        res = cursor.fetchone()
-        conn.close()
-        
-        return default_start if res[0] is None else int(res[0]) + 1
-    except:
-        return default_start
-
-
-class GraphState(TypedDict):
-    table_name: str
-    columns_list: List[str]
-    id_column: str
-    row_count: int
-    start_id: int
-    generated_data: list
-    db_status: str  
-    appt_start_seed: int 
-
-data_gen_prompt = PromptTemplate(
-    template="""
-    Generate {row_count} rows of JSON data for Table: '{table_name}'.
-    Columns required: {columns}
-    
-    INSTRUCTIONS:
-    1. Output MUST be a valid JSON list of dictionaries.
-    2. **Dates:** Format strictly 'YYYY-MM-DD HH:MM'.
-    3. **Variety:** Randomize Status (Approved, Pending, Rejected) and Types heavily.
-    4. **Placeholders:** Use placeholder names, python will replace them.
-    
-    Note: Do NOT generate '{id_column}' or 'Appointment_ID'.
-    
-    Output: JSON List only.
-    """,
-    input_variables=["table_name", "columns", "row_count", "id_column"]
+# LLM Setup
+llm = ChatGroq(
+    temperature=0.6, # Increased temperature for more creativity/randomness
+    model_name="llama-3.3-70b-versatile",
+    groq_api_key=os.getenv("GROQ_API_KEY")
 )
 
-def generate_data_node(state: GraphState):
-    cols_to_hide = [state['id_column'], "Appointment_ID"]
-    cols_for_llm = [c for c in state['columns_list'] if c not in cols_to_hide]
+ROW_COUNT = 100
+RESET_TABLE = False  # Keep False (Append Mode)
+
+# ------------------------------------------------------------------
+# 2. EXTENDED REALISTIC DATA POOLS (To avoid repetition)
+# ------------------------------------------------------------------
+REAL_DATA = {
+    # Codes
+    "SCH_STATE_CD": [2550, 2551, 2552, 2553, 4001, 4005, 6001], 
+    "APPT_TYPE_CD": [4001, 4002, 4003, 4501, 4502],
+    "ACTIVE_STATUS_CD": [188, 188, 188, 189], # Mostly Active
+    "CONTRIBUTOR_SYSTEM_CD": [3001, 3002, 3003, 3004],
+    "OE_FORMAT_ID": [50, 51, 89, 23, 44, 12],
+    "GENDER_CD": [101, 102, 103],
+    "OFFSET_BEG_UNITS_CD": [10, 20, 30], 
+    "OFFSET_END_UNITS_CD": [10, 20, 30],
+    "GRACE_PERIOD_CD": [60, 61],
     
-    chain = data_gen_prompt | llm | JsonOutputParser()
+    # Text Fields (High Variety)
+    "SCH_MEANING": ["APPOINTMENT", "BLOCK", "SLOT", "HOLIDAY", "ON_CALL", "PROCEDURE"],
+    "PARENT_ENTITY_NAME": ["PERSON", "ENCOUNTER", "ORGANIZATION", "ACCOUNT", "ORDER_CATALOG", "SCH_EVENT", "PRSNL"],
+    "APPT_REASON_FREE": [
+        "MRI Knee Scan", "Cardiac Consultation", "Routine Dental Checkup", 
+        "Post-Op Follow Up", "Blood Work Analysis", "Physical Therapy Session",
+        "Neurology Assessment", "Pediatric Vaccination", "Eye Exam", "X-Ray Chest"
+    ]
+}
+
+TABLES = {
+    "REFERRAL_ENTITY_RELTN": [
+        "REFERRAL_ENTITY_RELTN_ID", "REFERRAL_ID", "PARENT_ENTITY_NAME", "PARENT_ENTITY_ID",
+        "CREATE_DT_TM", "ACTIVE_IND", "ACTIVE_STATUS_DT_TM", "ACTIVE_STATUS_PRSNL_ID",
+        "ACTIVE_STATUS_CD", "UPDT_ID", "UPDT_DT_TM", "UPDT_TASK", "UPDT_APPLCTX",
+        "UPDT_CNT", "LAST_UTC_TS", "INST_ID", "TXN_ID_TEXT"
+    ],
+    "SCH_EVENT": [
+        "VERSION_DT_TM", "APPT_TYPE_CD", "APPT_SYNONYM_CD", "OE_FORMAT_ID", "ORDER_SENTENCE_ID",
+        "SCHEDULE_SEQ", "SCH_STATE_CD", "SCH_MEANING", "CONTRIBUTOR_SYSTEM_CD", "APPT_SYNONYM_FREE",
+        "APPT_REASON_FREE", "REQ_PRSNL_ID", "CANDIDATE_ID", "NULL_DT_TM", "BEG_EFFECTIVE_DT_TM",
+        "END_EFFECTIVE_DT_TM", "ACTIVE_IND", "ACTIVE_STATUS_CD", "ACTIVE_STATUS_DT_TM",
+        "ACTIVE_STATUS_PRSNL_ID", "UPDT_DT_TM", "UPDT_APPLCTX", "UPDT_ID", "UPDT_CNT", "UPDT_TASK",
+        "RECUR_TYPE_FLAG", "RECUR_PARENT_ID", "RECUR_TEMPLATE_ID", "RECUR_SEQ_NBR", "EVENT_RECUR_ID",
+        "PROTOCOL_TYPE_FLAG", "ESO_SEND_IND", "OFFSET_BEG_UNITS", "OFFSET_BEG_UNITS_CD",
+        "OFFSET_BEG_UNITS_MEANING", "OFFSET_END_UNITS", "OFFSET_END_UNITS_CD",
+        "OFFSET_END_UNITS_MEANING", "OFFSET_EVENT_ID", "OFFSET_FROM_CD", "OFFSET_FROM_MEANING",
+        "OFFSET_TYPE_CD", "OFFSET_TYPE_MEANING", "PROTOCOL_PARENT_ID", "PROTOCOL_SEQ_NBR", "GRP_DESC",
+        "GRP_CAPACITY", "GRP_NBR_SCHED", "GRP_FLAG", "GRP_CLOSED_IND", "GRP_SHARED_IND",
+        "GRP_BEG_DT_TM", "GRP_END_DT_TM", "EVENT_CLASS_CD", "SCH_EVENT_SEQ", "REFER_DT_TM",
+        "REFER_PRINTED_IND", "LAST_UTC_TS", "INST_ID", "TXN_ID_TEXT", "ORIG_REQ_END_DT_TM",
+        "ORIG_REQ_START_DT_TM", "FIRST_BKD_ASI_DT_TM", "GRACE_PERIOD_VALUE", "GRACE_PERIOD_CD",
+        "REQUEST_RANGE_RETAIN_IND", "GRACE_PERIOD_MEANING", "SCH_EVENT_ID"
+    ]
+}
+
+# ------------------------------------------------------------------
+# 3. LLM GENERATION
+# ------------------------------------------------------------------
+def generate_llm_data(row_count):
+    prompt_text = f"""
+    Generate realistic synthetic data for: REFERRAL_ENTITY_RELTN and SCH_EVENT.
+    RULES:
+    1. Output VALID JSON. Keys: "REFERRAL_ENTITY_RELTN", "SCH_EVENT".
+    2. List of {row_count} rows per key.
+    3. DATES: 'BEG_EFFECTIVE_DT_TM' < 'END_EFFECTIVE_DT_TM'.
+    
+    COLUMNS:
+    REFERRAL_ENTITY_RELTN: {json.dumps(TABLES['REFERRAL_ENTITY_RELTN'])}
+    SCH_EVENT: {json.dumps(TABLES['SCH_EVENT'])}
+
+    RETURN JSON ONLY.
+    """
+    try:
+        prompt = ChatPromptTemplate.from_template(prompt_text)
+        chain = prompt | llm
+        response = chain.invoke({})
+        content = response.content.strip().replace("```json", "").replace("```", "")
+        return json.loads(content)
+    except Exception as e:
+        print(f"LLM Error: {e}")
+        return {}
+
+# ------------------------------------------------------------------
+# 4. SMART PROCESSING (High Variety Logic)
+# ------------------------------------------------------------------
+def get_random_time_str():
+    dt = fake.date_time_between(start_date='-1y', end_date='now')
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+def sanitize_row(row, table_name, index, start_id):
+    new_row = {}
+    start_dt = fake.date_time_between(start_date='-6m', end_date='now')
+    end_dt = start_dt + timedelta(minutes=random.choice([15, 30, 45, 60, 90]))
+    
+    for col, val in row.items():
+        col_upper = col.upper()
+        
+        # --- 1. Hardcoded Variety for Text Columns ---
+        if col_upper in REAL_DATA:
+            final_val = random.choice(REAL_DATA[col_upper])
+        
+        # --- 2. Dynamic Text Generation (Avoids Repetition) ---
+        elif col_upper.endswith(('_DESC', '_TEXT', '_FREE', '_MEANING')):
+            # Combine a fake word with a random number to guarantee uniqueness
+            final_val = f"{fake.catch_phrase()} {random.randint(1, 100)}"
+        
+        elif col_upper.endswith('_NAME'):
+            final_val = fake.company() if "ENTITY" in col_upper else fake.name()
+
+        # --- 3. Date Fix ---
+        elif col_upper.endswith(('_DT_TM', '_DATE', '_TS')):
+            if col_upper == 'BEG_EFFECTIVE_DT_TM':
+                final_val = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+            elif col_upper == 'END_EFFECTIVE_DT_TM':
+                final_val = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                final_val = get_random_time_str()
+        
+        # --- 4. Codes & IDs ---
+        elif col_upper.endswith('_CD'):
+             final_val = int(val) if isinstance(val, (int, float)) or (isinstance(val, str) and val.isdigit()) else random.randint(100, 999)
+
+        elif col_upper.endswith('_ID'):
+            final_val = (start_id + index) if col_upper == f"{table_name}_ID" else random.randint(100000, 999999)
+        
+        # --- 5. Indicators ---
+        elif col_upper.endswith(('_IND', '_FLAG')):
+            final_val = random.choices([1, 0], weights=[0.9, 0.1])[0]
+
+        # --- 6. Numerics (No Zeros) ---
+        elif col_upper.endswith(('_VALUE', '_UNITS', '_AMT', '_CAPACITY')):
+             try: 
+                 v = float(val)
+                 final_val = v if v > 0 else float(random.choice([15, 30, 45, 60, 10, 5]))
+             except: 
+                 final_val = float(random.choice([15, 30, 45, 60, 10, 5]))
+
+        elif col_upper.endswith(('_SEQ', '_NBR', '_CNT')):
+             final_val = random.randint(1, 20)
+        
+        # --- Default ---
+        else:
+            final_val = val if val else fake.word()
+            
+        new_row[col] = final_val
+
+    # Default Fillers
+    for required_col in TABLES[table_name]:
+        if required_col not in new_row:
+            if required_col.endswith(('_IND', '_FLAG')): new_row[required_col] = 1
+            elif required_col.endswith('_ID'): new_row[required_col] = random.randint(1000,9999)
+            elif required_col.endswith(('_SEQ', '_NBR')): new_row[required_col] = 1
+            else: new_row[required_col] = None
+
+    return new_row
+
+def process_data(llm_data, db_sequences):
+    clean_tables = {}
+    for table_name in TABLES:
+        raw_rows = llm_data.get(table_name, [])
+        if not raw_rows: raw_rows = [{c: None for c in TABLES[table_name]} for _ in range(ROW_COUNT)]
+        cleaned_rows = []
+        current_id_start = db_sequences.get(table_name, 1)
+        for i, row in enumerate(raw_rows):
+            cleaned_rows.append(sanitize_row(row, table_name, i, current_id_start))
+        clean_tables[table_name] = cleaned_rows
+    return clean_tables
+
+# ------------------------------------------------------------------
+# 5. DATABASE OPERATIONS
+# ------------------------------------------------------------------
+def get_sql_type(col_name):
+    col = col_name.upper()
+    if col.endswith(('_ID', '_NBR', '_CNT', '_SEQ', '_KEY')): return "BIGINT"
+    elif col.endswith(('_DT_TM', '_TS', '_DATE')): return "DATETIME2(0)"
+    elif col.endswith(('_IND', '_FLAG')): return "BIT"
+    elif col.endswith(('_AMT', '_COST', '_VALUE', '_UNITS', '_CAPACITY')): return "DECIMAL(18,2)"
+    elif col.endswith(('_CD')): return "INT"
+    else: return "NVARCHAR(MAX)"
+
+def get_next_id(cursor, table_name):
+    if RESET_TABLE: return 1
+    try:
+        cursor.execute(f"SELECT OBJECT_ID(N'dbo.{table_name}', N'U')")
+        if not cursor.fetchone()[0]: return 1
+        pk_col = f"{table_name}_ID"
+        cursor.execute(f"SELECT MAX({pk_col}) FROM {table_name}")
+        max_id = cursor.fetchone()[0]
+        return (int(max_id) + 1) if max_id is not None else 1
+    except: return 1
+
+def ensure_table_and_insert(cursor, table_name, rows):
+    if not rows: return
+    cols = list(rows[0].keys())
+    
+    # 1. DROP Logic DISABLED
+    if RESET_TABLE:
+        cursor.execute(f"IF OBJECT_ID(N'dbo.{table_name}', N'U') IS NOT NULL DROP TABLE {table_name}")
+        print(f"[INFO] Dropped old table {table_name}.")
+
+    # 2. Check/Create Table
+    cursor.execute(f"SELECT OBJECT_ID(N'dbo.{table_name}', N'U')")
+    exists = cursor.fetchone()[0]
+    
+    if not exists:
+        col_defs = [f"[{c}] {get_sql_type(c)} NULL" for c in cols]
+        cursor.execute(f"CREATE TABLE {table_name} ({', '.join(col_defs)})")
+        cursor.commit()
+        print(f"[SUCCESS] Created table {table_name}.")
+
+    # 3. Insert Data
+    placeholders = ", ".join(["?"] * len(cols))
+    sql = f"INSERT INTO {table_name} ({', '.join([f'[{c}]' for c in cols])}) VALUES ({placeholders})"
+    data = [[r.get(c) for c in cols] for r in rows]
     
     try:
-        result = chain.invoke({
-            "table_name": state["table_name"],
-            "columns": ", ".join(cols_for_llm),
-            "row_count": state["row_count"],
-            "id_column": state["id_column"]
-        })
-        
-        rows = result if isinstance(result, list) else result.get("data", [])
-        
-        current_id = state['start_id']
-        
-        current_appt_id = state.get('appt_start_seed', 161)
-        
-        cleaned_data = []
-        
-        clinic_suffixes = ["General Hospital", "Dental Clinic", "Eye Care Centre", "Polyclinic", "Health Hub", "Nursing Home", "Medicity"]
-        
-        for row in rows:
-            new_row = {}
-            new_row[state['id_column']] = current_id
-            
-            for key, value in row.items():
-                new_row[key] = value
-
-            # Appointment ID Logic
-            if "Appointment_ID" in state['columns_list']:
-                new_row["Appointment_ID"] = current_appt_id
-                current_appt_id += 1 
-
-            # Faker Names
-            if any(x in state['columns_list'] for x in ["Patient_Name", "Name"]):
-                key = next((k for k in new_row.keys() if "Name" in k and k != "Provider_Name" and k != "Clinic_Name"), None)
-                if key: new_row[key] = fake.name()
-            
-            if "Provider_Name" in new_row:
-                new_row["Provider_Name"] = "Dr. " + fake.first_name() + " " + fake.last_name()
-            
-            if any(x in state['columns_list'] for x in ["City", "Location"]):
-                key = next((k for k in new_row.keys() if k in ["City", "Location"]), None)
-                if key: new_row[key] = fake.city()
-
-            # Clinic Name Logic
-            if "Clinic_Name" in state['columns_list']:
-                new_row["Clinic_Name"] = f"{fake.last_name()} {random.choice(clinic_suffixes)}"
-
-            # Date Format
-            for k, v in new_row.items():
-                if isinstance(v, str) and ("-" in v) and (":" in v):
-                    new_row[k] = format_time_no_seconds(v)
-            
-            current_id += 1
-            cleaned_data.append(new_row)
-            
-        return {"generated_data": cleaned_data}
-        
+        cursor.executemany(sql, data)
+        cursor.commit()
+        print(f"[SUCCESS] Appended {len(rows)} rows to {table_name}.")
     except Exception as e:
-        print(f"Gen Error: {e}")
-        return {"generated_data": []}
+        print(f"[ERROR] Insert failed for {table_name}: {e}")
 
-def save_to_sql_server_node(state: GraphState):
-    data = state["generated_data"]
-    table = state["table_name"]
-    DB_NAME = "ODS"
-    
-    if not data: return {"db_status": "No Data to Save"}
+# ------------------------------------------------------------------
+# 6. MAIN
+# ------------------------------------------------------------------
+def main():
+    conn_str = (
+        f"DRIVER={{ODBC Driver 17 for SQL Server}};"
+        f"SERVER={os.getenv('DB_SERVER')};"
+        f"DATABASE={os.getenv('DB_NAME')};"
+        f"UID={os.getenv('DB_USER')};"
+        f"PWD={os.getenv('DB_PASSWORD')}"
+    )
 
     try:
-        conn = pyodbc.connect("DRIVER={ODBC Driver 17 for SQL Server};SERVER=.;Trusted_Connection=yes;")
-        cursor = conn.cursor()
+        with pyodbc.connect(conn_str) as conn:
+            cursor = conn.cursor()
+            
+            print("--- 1. Fetching Sequence Info ---")
+            db_sequences = {}
+            for table in TABLES:
+                db_sequences[table] = get_next_id(cursor, table)
+                print(f"   > {table} next ID: {db_sequences[table]}")
 
-        cursor.execute(f"IF NOT EXISTS (SELECT * FROM sys.databases WHERE name = '{DB_NAME}') BEGIN CREATE DATABASE {DB_NAME}; END")
-        cursor.execute(f"USE {DB_NAME}")
+            print("--- 2. Generating Data ---")
+            raw_data = generate_llm_data(ROW_COUNT)
+            final_data = process_data(raw_data, db_sequences)
 
-        if "dbo." not in table: table = f"dbo.[{table}]"
-
-        first_row = data[0]
-        sql_cols = []
-        
-        for col, val in first_row.items():
-            if col == state['id_column'] or col == "Appointment_ID": sql_type = "INT"
-            elif isinstance(val, int): sql_type = "INT"
-            elif isinstance(val, float): sql_type = "DECIMAL(10,2)"
-            elif "Date" in col or "Time" in col: 
-                sql_type = "NVARCHAR(20)" 
-            else: 
-                sql_type = "NVARCHAR(MAX)"
-            sql_cols.append(f"[{col}] {sql_type}")
-
-        cursor.execute(f"IF OBJECT_ID('{table}', 'U') IS NULL CREATE TABLE {table} ({', '.join(sql_cols)});")
-        
-        keys = first_row.keys()
-        cols_str = ", ".join([f"[{k}]" for k in keys])
-        placeholders = ", ".join(["?"] * len(keys))
-        insert_sql = f"INSERT INTO {table} ({cols_str}) VALUES ({placeholders})"
-
-        for row in data:
-            cursor.execute(insert_sql, tuple(row[k] for k in keys))
-
-        conn.commit()
-        conn.close()
-        return {"db_status": f"Saved {len(data)} Rows. ID & ApptID Updated from DB."}
-
+            print("--- 3. Database Operations (Append Mode) ---")
+            for table in TABLES:
+                ensure_table_and_insert(cursor, table, final_data.get(table, []))
+                
     except Exception as e:
-        return {"db_status": f"Error: {str(e)}"}
-
-def build_graph():
-    workflow = StateGraph(GraphState)
-    workflow.add_node("generator", generate_data_node)
-    workflow.add_node("saver", save_to_sql_server_node)
-    workflow.set_entry_point("generator")
-    workflow.add_edge("generator", "saver") 
-    workflow.add_edge("saver", END)         
-    return workflow.compile()
+        print(f"Connection Error: {e}")
 
 if __name__ == "__main__":
-    
-    tables_to_create = [
-        {
-            "name": "dbo.Referral_Entity_RELTN",
-            "columns": ["Referral_ID", "Appointment_ID", "Patient_Name", "Referral_Status", "Referral_Date", "Clinic_Name"],
-            "id_column": "Referral_ID",
-            "rows": 50, 
-            "start_seed": 5001,
-            "appt_start_seed": 101
-        },
-        {
-            "name": "dbo.SCH_Event",
-            "columns": ["Event_ID", "Event_Type", "Start_Time", "End_Time", "Location", "Provider_Name", "Event_Status"],
-            "id_column": "Event_ID",
-            "rows": 200,
-            "start_seed": 9001
-        }
-    ]
-    
-    app = build_graph()
-
-    for table_info in tables_to_create:
-        
-        start_id = get_next_id(
-            table_info["name"], 
-            table_info["id_column"], 
-            default_start=table_info.get("start_seed", 1)
-        )
-
-        
-        appt_start_seed = table_info.get("appt_start_seed", 101)
-        if "Appointment_ID" in table_info["columns"]:
-            appt_start_seed = get_next_id(
-                table_info["name"], 
-                "Appointment_ID", 
-                default_start=table_info.get("appt_start_seed", 101)
-            )
-
-        print(f"Generating for {table_info['name']}... Start ID: {start_id}")
-
-        inputs = {
-            "table_name": table_info["name"],
-            "columns_list": table_info["columns"],
-            "id_column": table_info["id_column"],
-            "row_count": table_info["rows"],
-            "start_id": start_id,
-            "generated_data": [],
-            "db_status": "Pending",
-            "appt_start_seed": appt_start_seed 
-        }
-        
-        final_state = app.invoke(inputs)
-        print(f"Result: {final_state['db_status']}")
+    main()
